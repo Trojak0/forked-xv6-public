@@ -396,15 +396,20 @@ clearpteu(pde_t *pgdir, char *uva)
   *pte &= ~PTE_U;
 }
 
+static void makecow(pte_t *pte);
+
 // Given a parent process's page table, create a copy
 // of it for a child.
 pde_t*
 copyuvm(pde_t *pgdir, uint sz)
 {
+  // Copy-on-write fork (bonus): instead of copying every page, the child
+  // maps the parent's frames. Writable pages become read-only + PTE_COW in
+  // both parent and child; the first write by either one faults and
+  // copyonwrite() gives the writer its own copy.
   pde_t *d;
   pte_t *pte;
-  addr_t pa, i, flags;
-  char *mem;
+  addr_t pa, i;
 
   if((d = setupkvm()) == 0)
     return 0;
@@ -413,17 +418,20 @@ copyuvm(pde_t *pgdir, uint sz)
       panic("copyuvm: pte should exist");
     if(!(*pte & PTE_P))
       panic("copyuvm: page not present");
+    makecow(pte);
     pa = PTE_ADDR(*pte);
-    flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
+    if(mappages(d, (void*)i, PGSIZE, pa, PTE_FLAGS(*pte)) < 0)
       goto bad;
-    memmove(mem, (char*)P2V(pa), PGSIZE);
-    if(mappages(d, (void*)i, PGSIZE, V2P(mem), flags) < 0)
-      goto bad;
+    kretain(P2V(pa));
   }
+  // The parent's PTEs just lost PTE_W: flush its TLB.
+  if(proc && pgdir == proc->pgdir)
+    lcr3(V2P(pgdir));
   return d;
 
 bad:
+  if(proc && pgdir == proc->pgdir)
+    lcr3(V2P(pgdir));
   freevm(d);
   return 0;
 }
@@ -468,19 +476,96 @@ copyout(pde_t *pgdir, addr_t va, void *p, uint64 len)
   return 0;
 }
 
+// Return the PTE for user virtual address va in pgdir, but only if it maps
+// a present, user-accessible page. Otherwise return 0.
+static pte_t *
+userpte(pde_t *pgdir, addr_t va)
+{
+  pte_t *pte = walkpgdir(pgdir, (void *)va, 0);
+  if(pte && (*pte & PTE_P) && (*pte & PTE_U))
+    return pte;
+  return 0;
+}
+
+// Write-protect a page that is (or is about to be) shared. Pages that were
+// writable are marked PTE_COW so copyonwrite() knows to give the writer a copy.
+// Pages that were read-only to begin with stay read-only.
+static void
+makecow(pte_t *pte)
+{
+  if(*pte & PTE_W)
+    *pte = (*pte & ~PTE_W) | PTE_COW;
+}
+
 /* deduplicate pages between process virtual address vstart and virtual address vend */
 void
 dedup(void *vstart, void *vend)
 {
-  cprintf("didn't dedup anything\n");
-  return;
+  addr_t start = PGROUNDDOWN((addr_t)vstart);
+  addr_t end = PGROUNDUP((addr_t)vend);
+  addr_t i, j, fi, fj;
+  pte_t *pi, *pj;
+
+  // Pass 1: refresh the checksum of every frame mapped in the range, so
+  // frames_are_identical() can reject most non-matching pairs cheaply.
+  for(i = start; i < end; i += PGSIZE)
+    if((pi = userpte(proc->pgdir, i)) != 0)
+      update_checksum(PTE_ADDR(*pi));
+
+  // Pass 2: for every page j, look for an earlier page i with identical
+  // contents. If found, map j to i's frame and release j's frame.
+  for(j = start; j < end; j += PGSIZE){
+    if((pj = userpte(proc->pgdir, j)) == 0)
+      continue;
+    fj = PTE_ADDR(*pj);
+    for(i = start; i < j; i += PGSIZE){
+      if((pi = userpte(proc->pgdir, i)) == 0)
+        continue;
+      fi = PTE_ADDR(*pi);
+      if(fi == fj)                   // already sharing a frame
+        break;
+      if(!frames_are_identical(fi, fj))
+        continue;
+      // Share frame fi between i and j; both become copy-on-write.
+      kretain(P2V(fi));
+      makecow(pi);
+      makecow(pj);
+      *pj = fi | PTE_FLAGS(*pj);
+      krelease(P2V(fj));
+      break;
+    }
+  }
+
+  // The page table changed under the running process: flush the TLB.
+  lcr3(V2P(proc->pgdir));
 }
 
-/* maybe perform copy-on-write on the page that contains virtual address v. 
+/* maybe perform copy-on-write on the page that contains virtual address v.
    returns 1 if copy-on-write was performed, 0 otherwise. */
 int
 copyonwrite(char* v)
 {
-  cprintf("didn't copyonwrite anything\n");
-  return 0;
+  addr_t va = PGROUNDDOWN((addr_t)v);
+  pte_t *pte;
+  addr_t pa;
+  char *mem;
+
+  if(proc == 0 || va >= KERNBASE)
+    return 0;
+  if((pte = userpte(proc->pgdir, va)) == 0 || !(*pte & PTE_COW))
+    return 0;                        // not a COW page: a real protection fault
+
+  pa = PTE_ADDR(*pte);
+  if(krefcount(P2V(pa)) == 1){
+    // Last user of this frame: no need to copy, just make it writable again.
+    *pte = (*pte | PTE_W) & ~PTE_COW;
+  } else {
+    if((mem = kalloc()) == 0)
+      return 0;                      // out of memory: let trap() kill the process
+    memmove(mem, P2V(pa), PGSIZE);
+    *pte = V2P(mem) | ((PTE_FLAGS(*pte) | PTE_W) & ~PTE_COW);
+    krelease(P2V(pa));
+  }
+  lcr3(V2P(proc->pgdir));            // drop the stale read-only TLB entry
+  return 1;
 }

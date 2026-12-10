@@ -93,7 +93,8 @@ kalloc(void)
   if(kmem.use_lock)
     release(&kmem.lock);
 
-  frameinfo[PGINDEX(V2P(r))].refs = 1;
+  if(r)   // out of memory: r == 0 has no frameinfo entry
+    frameinfo[PGINDEX(V2P(r))].refs = 1;
   return (char*)r;
 }
 
@@ -102,8 +103,9 @@ kalloc(void)
 krelease(char *v)
 {
   addr_t frame = V2P(v);
-  frameinfo[PGINDEX(frame)].refs--;
-  if (frameinfo[PGINDEX(frame)].refs == 0)
+  // Atomic: with copy-on-write fork, processes on different CPUs can
+  // drop references to the same frame at the same time.
+  if (__sync_sub_and_fetch(&frameinfo[PGINDEX(frame)].refs, 1) == 0)
     kfree(P2V(frame));
 }
 
@@ -111,7 +113,7 @@ krelease(char *v)
 kretain(char *v)
 {
   addr_t frame = V2P(v);
-  frameinfo[PGINDEX(frame)].refs++;
+  __sync_fetch_and_add(&frameinfo[PGINDEX(frame)].refs, 1);
 }
 
   int
