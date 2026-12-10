@@ -66,6 +66,7 @@ trap(struct trapframe *tf)
     if(cpunum() == 0){
       acquire(&tickslock);
       ticks++;
+      check_alarms();
       wakeup(&ticks);
       release(&tickslock);
     }
@@ -116,6 +117,12 @@ trap(struct trapframe *tf)
   // until it gets to the regular system call return.)
   if(proc && proc->killed && (tf->cs&3) == DPL_USER)
     exit();
+
+  // A process spinning in user mode never makes a system call, so act on
+  // default/ignored signals here too. (User handlers are only started on
+  // syscall return, which is where sigret's register restore applies.)
+  if(proc && proc->signal_pending && (tf->cs&3) == DPL_USER)
+    check_signals(0);
 
   // Force process to give up CPU on clock tick.
   // If interrupts were on while locks held, would need to check nlock.

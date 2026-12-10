@@ -94,6 +94,12 @@ exec(char *path, char **argv)
       last = s+1;
   safestrcpy(proc->name, last, sizeof(proc->name));
 
+  // Caught signals revert to the default action; ignored ones stay ignored.
+  for(i = 0; i < NSIG; i++)
+    if(proc->sighandler[i] != SIG_IGN)
+      proc->sighandler[i] = SIG_DFL;
+  proc->insignal = 0;
+
   // Commit to the user image.
   proc->pgdir = pgdir;
   proc->sz = sz;

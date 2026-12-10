@@ -217,6 +217,10 @@ consoleintr(int (*getc)(void))
     case C('Z'): // reboot
       lidt(0,0);
       break;
+    case C('C'):  // Interrupt the foreground process.
+      consputc('^'); consputc('C'); consputc('\n');
+      sigint_fg();
+      break;
     case C('P'):  // Process listing.
       procdump();
       break;
@@ -260,7 +264,7 @@ consoleread(struct inode *ip, uint off, char *dst, int n)
   acquire(&input.lock);
   while(n > 0){
     while(input.r == input.w){
-      if (proc->killed) {
+      if (proc->killed || proc->signal_pending) {  // interrupted by a signal
         release(&input.lock);
         ilock(ip);
         return -1;

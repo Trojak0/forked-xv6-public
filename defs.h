@@ -123,8 +123,11 @@ void            yield(void);
 void            alarm(int);
 void            check_alarms(void);
 void            signal(int, void (*)(int));
-void            check_signals();
-void            fgproc();
+void            check_signals(struct trapframe*);
+addr_t          sigret(void);
+void            fgproc(void);
+void            sigint_fg(void);
+void            clear_fg(void);
 
 // swtch.S
 void            swtch(struct context**, struct context*);

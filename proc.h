@@ -47,6 +47,9 @@ struct context {
 
 enum procstate { UNUSED, EMBRYO, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 enum signal { SIGINT=2, SIGKILL=9, SIGALRM=14 };
+#define NSIG    32               // signal numbers are 1..NSIG-1
+#define SIG_DFL ((addr_t)0)      // default disposition: kill the process
+#define SIG_IGN ((addr_t)1)      // ignore the signal
 
 // Per-process state
 struct proc {
@@ -64,7 +67,11 @@ struct proc {
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 
-  enum signal signal_pending;  
+  int signal_pending;           // bitmask of pending signals (bit n = signal n)
+  addr_t sighandler[NSIG];      // disposition: SIG_DFL, SIG_IGN or a user function
+  uint alarmticks;              // tick at which SIGALRM is due (0 = no alarm)
+  int insignal;                 // running a user signal handler right now
+  struct trapframe sigtf;       // registers saved before calling the handler
 };
 
 // Process memory is laid out contiguously, low addresses first:

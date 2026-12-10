@@ -173,5 +173,5 @@ syscall(struct trapframe *tf)
             proc->pid, proc->name, num);
     tf->rax = -1;
   }
-  check_signals();
+  check_signals(tf);
 }

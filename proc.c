@@ -6,6 +6,7 @@
 #include "x86.h"
 #include "proc.h"
 #include "spinlock.h"
+#include "syscall.h"
 
 struct {
   struct spinlock lock;
@@ -49,6 +50,9 @@ allocproc(void)
 found:
   p->state = EMBRYO;
   p->signal_pending = 0;
+  p->alarmticks = 0;
+  p->insignal = 0;
+  memset(p->sighandler, 0, sizeof(p->sighandler));
   p->pid = nextpid++;
 
   release(&ptable.lock);
@@ -161,6 +165,9 @@ fork(void)
 
   safestrcpy(np->name, proc->name, sizeof(proc->name));
 
+  // Like Unix, the child inherits signal dispositions.
+  memmove(np->sighandler, proc->sighandler, sizeof(np->sighandler));
+
   pid = np->pid;
 
   __sync_synchronize();
@@ -181,6 +188,8 @@ exit(void)
 
   if(proc == initproc)
     panic("init exiting");
+
+  clear_fg();
 
   // Close all open files.
   for(fd = 0; fd < NOFILE; fd++){
@@ -425,25 +434,148 @@ wakeup(void *chan)
 }
 
 
+// pid of the foreground process (the one Ctrl-C interrupts), 0 if none.
+static int fgpid;
+
+// Deliver SIGALRM to the calling process after secs seconds.
+// alarm(0) cancels a pending alarm.
 void
-alarm(int secs) {
-  cprintf("alarm did nothing\n");
+alarm(int secs)
+{
+  acquire(&tickslock);
+  proc->alarmticks = secs > 0 ? ticks + secs * 100 : 0;   // 100 ticks/second
+  release(&tickslock);
 }
 
+// Called from the timer interrupt (cpu 0, tickslock held):
+// raise SIGALRM in every process whose alarm has expired.
 void
-signal(int signum, void (*handler)(int)) {
-  cprintf("In signal(), with number %d and handler %x\n",signum,(int)handler);
-}
+check_alarms(void)
+{
+  struct proc *p;
 
-void
-check_signals() {
-  if (proc->killed)
-    exit();
-
-  if(proc && proc->signal_pending) {
-    cprintf("got a signal, exiting\n");
-    exit();
+  acquire(&ptable.lock);
+  for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+    if(p->state == UNUSED || p->alarmticks == 0 || ticks < p->alarmticks)
+      continue;
+    p->alarmticks = 0;
+    p->signal_pending |= 1 << SIGALRM;
+    if(p->state == SLEEPING)
+      p->state = RUNNABLE;
   }
+  release(&ptable.lock);
+}
+
+// Set the disposition of signal signum: SIG_DFL, SIG_IGN or a handler.
+void
+signal(int signum, void (*handler)(int))
+{
+  if(signum <= 0 || signum >= NSIG || signum == SIGKILL)
+    return;                       // SIGKILL can't be caught or ignored
+  proc->sighandler[signum] = (addr_t)handler;
+}
+
+// The calling process becomes the foreground process.
+void
+fgproc(void)
+{
+  fgpid = proc->pid;
+}
+
+// Ctrl-C: send SIGINT to the foreground process, if there is one.
+void
+sigint_fg(void)
+{
+  if(fgpid > 0)
+    kill(fgpid, SIGINT);
+}
+
+// Forget the foreground process when it exits.
+void
+clear_fg(void)
+{
+  if(fgpid == proc->pid)
+    fgpid = 0;
+}
+
+// Machine code placed on the user stack as the handler's return address:
+//   mov $SYS_sigret, %eax ; syscall
+// (the same thing the user-space sigret() stub in usys.S does)
+static uchar sigret_code[] = { 0xb8, SYS_sigret, 0, 0, 0, 0x0f, 0x05 };
+
+// Arrange for the user handler of signal signum to run when the
+// syscall described by tf returns to user mode. Returns 0 on failure.
+static int
+setup_handler(struct trapframe *tf, int signum)
+{
+  addr_t sp, code;
+
+  // Save every user register; sys_sigret puts them back afterwards.
+  proc->sigtf = *tf;
+
+  // Build the handler's stack frame below the user's stack:
+  //   [ ... interrupted frames ... ]
+  //   [ 128-byte red zone, left untouched ]
+  //   [ sigret machine code ]  <- code
+  //   [ address of that code ] <- new %rsp (the handler's return address)
+  sp = tf->rsp - 128;
+  sp = (sp - sizeof(sigret_code)) & ~0xF;
+  code = sp;
+  if(copyout(proc->pgdir, code, sigret_code, sizeof(sigret_code)) < 0)
+    return 0;
+  sp -= 8;                        // after the push, %rsp % 16 == 8 like after a call
+  if(copyout(proc->pgdir, sp, &code, sizeof(code)) < 0)
+    return 0;
+
+  // sysret takes %rip from %rcx; the handler runs in user mode only.
+  tf->rcx = tf->rip = proc->sighandler[signum];
+  tf->rsp = sp;
+  tf->rdi = signum;               // handler's first argument
+  proc->insignal = 1;
+  return 1;
+}
+
+// Called before returning to user space from a system call (tf is the
+// syscall's trap frame). Acts on at most one pending signal.
+void
+check_signals(struct trapframe *tf)
+{
+  int signum;
+  addr_t h;
+
+  if(proc == 0)
+    return;
+  if(proc->killed)
+    exit();
+
+  for(signum = 1; signum < NSIG; signum++){
+    if(!(proc->signal_pending & (1 << signum)))
+      continue;
+    h = proc->sighandler[signum];
+    if(signum == SIGKILL || h == SIG_DFL)
+      exit();                     // default action: terminate
+    if(h == SIG_IGN){
+      proc->signal_pending &= ~(1 << signum);
+      continue;
+    }
+    if(tf == 0 || proc->insignal)
+      return;                     // run user handlers one at a time, on syscall return
+    proc->signal_pending &= ~(1 << signum);
+    if(!setup_handler(tf, signum))
+      exit();                     // couldn't build the stack frame
+    return;
+  }
+}
+
+// sigret: the handler returned; restore the registers saved before it ran.
+addr_t
+sigret(void)
+{
+  if(!proc->insignal)
+    return proc->tf->rax;         // not in a handler: nothing to undo
+  *proc->tf = proc->sigtf;        // syscall_trapret pops these into the registers
+  proc->insignal = 0;
+  return proc->tf->rax;           // syscall() stores this into tf->rax again
 }
 
 // Signal the process with the given pid and signal
@@ -455,8 +587,18 @@ kill(int pid, int signal)
   acquire(&ptable.lock);
   for(p = ptable.proc; p < &ptable.proc[NPROC]; p++) { 
     if(p->pid == pid){
-      p->killed = 1;
-      
+      if(signal <= 0 || signal >= NSIG){
+        release(&ptable.lock);
+        return -1;
+      }
+      if(signal == SIGKILL)
+        p->killed = 1;
+      else if(p->sighandler[signal] == SIG_IGN){
+        release(&ptable.lock);    // ignored: drop it right away
+        return 0;
+      } else
+        p->signal_pending |= 1 << signal;
+
       // Wake process from sleep if necessary.
       if(p->state == SLEEPING)
         p->state = RUNNABLE;

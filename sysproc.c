@@ -60,15 +60,14 @@ int sys_signal(void) {
   return 0;
 }
 
-int
+addr_t
 sys_sigret(void) {
-  cprintf("In sys_sigret\n");
-  return 0;
+  return sigret();
 }
 
-int 
+addr_t
 sys_fgproc(void) {
-  cprintf("In sys_fgproc\n");
+  fgproc();
   return 0;
 }
 
@@ -102,9 +101,9 @@ sys_sleep(void)
   acquire(&tickslock);
   ticks0 = ticks;
   while(ticks - ticks0 < n){
-    if(proc->killed){
+    if(proc->killed || proc->signal_pending){
       release(&tickslock);
-      return -1;
+      return -1;                    // interrupted by a signal
     }
     sleep(&ticks, &tickslock);
   }
