@@ -255,6 +255,13 @@ create(char *path, short type, short major, short minor)
     return 0;
   }
 
+  // Mounted file systems (iso9660fs, procfs) are read-only: new files
+  // can only be created on the xv6 disk itself.
+  if(dp->mounted_dev || dp->dev != ROOTDEV){
+    iunlockput(dp);
+    return 0;
+  }
+
   if((ip = ialloc(dp->dev, type, dp)) == 0)
     panic("create: ialloc");
 

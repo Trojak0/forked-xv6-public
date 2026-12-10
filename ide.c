@@ -88,7 +88,12 @@ idestart(struct buf *b)
 {
   if(b == 0)
     panic("idestart");
-  if(b->blockno >= FSSIZE)
+  // FSSIZE is the size of the xv6 file system disk only. The CD-ROM
+  // (dev 2) holds a much larger ISO9660 image, so only limit it to what
+  // a 28-bit LBA address can reach.
+  if(b->dev < 2 && b->blockno >= FSSIZE)
+    panic("incorrect blockno");
+  if(b->blockno >= (1 << 28) / (BSIZE/SECTOR_SIZE))
     panic("incorrect blockno");
   int sector_per_block =  BSIZE/SECTOR_SIZE;
   int sector = b->blockno * sector_per_block;
